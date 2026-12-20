@@ -86,7 +86,7 @@ print('Invalid digest, sequence, header and write failure rejected')
 
 # Exercise the exact browser code with asynchronous responses and a fake file.
 script=web[web.index('function openFile(event)'):web.index('</script>',web.index('function openFile(event)'))]
-script=script.replace(r'\x0D\x0A'+chr(92),'')
+script=script.replace(r'\r\n'+chr(92),'')
 subprocess.run(['node'],check=True,input=(script+"""
 const assert=require('node:assert/strict');
 const md5=s=>require('crypto').createHash('md5').update(s).digest('hex');
@@ -122,3 +122,53 @@ assert.equal(queue.length,0);
 assert.equal(progress,0);
 console.log('Browser chunk boundaries, acknowledgements and HTTP errors OK');
 """).encode())
+
+# Optional integration test: python3 tests/upload.py --browser after make verify
+import sys
+if '--browser' in sys.argv:
+    import re
+    import shutil
+    from playwright.sync_api import sync_playwright
+    from urllib.parse import urlsplit
+
+    tools = shutil.which('arm-none-eabi-nm') or '/workspace/stm32/sdk/usr/bin/arm-none-eabi-nm'
+    symbols = subprocess.check_output([tools, '-S', 'build/source.elf'], text=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / 'flash.bin'
+        subprocess.run([tools[:-2]+'objcopy', '-I', 'ihex', '-O', 'binary',
+                        'Sandwitch_boot_eth.hex', path], check=True)
+        image = path.read_bytes()
+
+    def fragment(i):
+        match = re.search(r'(\w+) (\w+) r HttpUpload_'+str(i), symbols)
+        offset = int(match[1],16) - 0x08000000
+        return image[offset:offset+int(match[2],16)-1]
+
+    html = b''.join(fragment(i) for i in (1,2,3))
+    var('writes').value = var('fail').value = 0
+    results, errors = [], []
+    def route(r):
+        req = r.request
+        if req.method == 'GET':
+            return r.fulfill(body=html,content_type='text/html')
+        msg = 'POST '+urlsplit(req.url).path+' HTTP/1.1\r\n'
+        msg += ''.join(k+': '+v+'\r\n' for k,v in req.headers.items())
+        ok = lib.post((msg+'\r\n').encode()+req.post_data_buffer)
+        results.append(ok)
+        r.fulfill(status=200 if ok else 400,body='Dziekuje' if ok else 'Blad')
+
+    data = bytes(range(256))*80
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=shutil.which('chromium'))
+        page = browser.new_page()
+        page.on('pageerror',lambda e: errors.append(str(e)))
+        page.route('**/*',route)
+        page.goto('http://device.test/')
+        assert page.evaluate('typeof openFile')=='function', errors
+        page.set_input_files('input',dict(name='test.bin',mimeType='application/octet-stream',
+                                          buffer=bytes(2048)+data))
+        page.wait_for_function("document.getElementById('demo').textContent==='100'",timeout=10000)
+        assert not errors and all(results) and len(results)==45
+        assert bytes((ctypes.c_ubyte*len(data)).in_dll(lib,'flash'))==data
+        print(len(results),'POSTs,',page.locator('#demo').inner_text(),page.locator('#ser').inner_text())
+        browser.close()
